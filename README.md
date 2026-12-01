@@ -3,7 +3,7 @@
 This is a FORK from **https://pagure.io/ironthree/pommes/tree/master**
 
 This project contains a model definition of maven POM files, with it an easy way
-to parse `pom.xml` files into data structures using `serde` / `serde-xml-rs`.
+to parse `pom.xml` files into data structures using `pommes::parse_str` / `quick-xml` and `serde`.
 
 ## mvn-genbr
 

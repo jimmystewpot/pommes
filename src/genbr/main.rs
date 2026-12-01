@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use pommes::{InterpolationLimits, Project, PropertyContext};
+use pommes::{InterpolationLimits, ParseLimits, Project, PropertyContext};
 
 const MAX_POM_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_MODULES: usize = 4_096;
@@ -35,7 +35,7 @@ fn write_output_file(path: &Path, output: &str) -> Result<(), String> {
     fs::write(path, output).map_err(|error| format!("Failed to write results to file '{}': {}", path.display(), error))
 }
 
-fn read_pom_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+fn read_pom_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let pre_meta = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !pre_meta.is_file() {
         return Err(format!("POM path '{}' is not a regular file.", path.display()));
@@ -68,7 +68,7 @@ fn read_pom_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
         ));
     }
 
-    String::from_utf8(buf).map_err(|error| format!("POM file '{}' is not valid UTF-8: {}", path.display(), error))
+    Ok(buf)
 }
 
 fn is_valid_maven_coordinate(value: &str) -> bool {
@@ -215,15 +215,19 @@ impl ResolverState {
 
         self.visited.insert(canonical_pom.clone());
 
-        let contents = match read_pom_bounded(&canonical_pom, MAX_POM_BYTES) {
-            Ok(contents) => contents,
+        let bytes = match read_pom_bounded(&canonical_pom, MAX_POM_BYTES) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 self.mod_error.push((module_label, error));
                 return;
             },
         };
 
-        let project: Project = match serde_xml_rs::from_str(&contents) {
+        let limits = ParseLimits {
+            max_bytes: MAX_POM_BYTES,
+            ..ParseLimits::default()
+        };
+        let project: Project = match pommes::parse_reader(bytes.as_slice(), &limits) {
             Ok(project) => project,
             Err(error) => {
                 self.mod_error.push((module_label, error.to_string()));
@@ -1323,7 +1327,7 @@ mod tests {
         );
 
         let canonical_root = fs::canonicalize(&root).expect("failed to canonicalize root");
-        let project: Project = serde_xml_rs::from_str(&root_pom).expect("failed to parse root POM");
+        let project: Project = pommes::parse_str(&root_pom).expect("failed to parse root POM");
         let mut state = ResolverState::new(MAX_MODULES, MAX_QUEUE_LEN);
         state.collect_project(&project, "root", &canonical_root, &canonical_root, false);
 
@@ -1547,6 +1551,52 @@ mod tests {
             errors.iter().any(|(_, msg)| msg.contains("cyclic")),
             "expected cyclic interpolation error in mod_error, got: {:?}",
             errors
+        );
+    }
+
+    #[test]
+    fn padded_property_values_in_project_and_profile_resolve_cleanly() {
+        let tmp = TempDir::new("padded-props");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <properties>
+                    <dep.group>
+                        org.example
+                    </dep.group>
+                </properties>
+                <profiles>
+                    <profile>
+                        <id>default-prof</id>
+                        <activation>
+                            <activeByDefault>true</activeByDefault>
+                        </activation>
+                        <properties>
+                            <prof.artifact> padded-lib </prof.artifact>
+                        </properties>
+                    </profile>
+                </profiles>
+                <dependencies>
+                    <dependency>
+                        <groupId>${dep.group}</groupId>
+                        <artifactId>${prof.artifact}</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        let (deps, _provided) =
+            resolve_build_requires(vec![root], false).expect("padded property values should trim and resolve cleanly");
+        assert!(
+            deps.contains(&(String::from("org.example"), String::from("padded-lib"))),
+            "expected trimmed interpolated dependency in {:?}",
+            deps
         );
     }
 }
