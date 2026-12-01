@@ -1,7 +1,12 @@
 #![warn(missing_debug_implementations)]
 #![warn(clippy::unwrap_used)]
 
+mod error;
+mod parse;
 mod parser;
+
+pub use error::PomError;
+pub use parse::{parse_reader, parse_str, parse_str_with_limits, ParseLimits};
 pub use parser::*;
 
 #[cfg(test)]
