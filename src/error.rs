@@ -33,6 +33,20 @@ pub enum PomError {
     #[error("POM input is not valid UTF-8: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
 
+    /// The XML prolog declared an encoding that is not supported.
+    #[error("unsupported XML encoding '{encoding}'")]
+    UnsupportedEncoding {
+        /// The declared encoding label.
+        encoding: String,
+    },
+
+    /// The input bytes were not valid for the detected or declared encoding.
+    #[error("invalid byte sequence for XML encoding '{encoding}'")]
+    InvalidEncoding {
+        /// The detected or declared encoding name.
+        encoding: String,
+    },
+
     /// The XML was malformed or failed to deserialise into a [`crate::Project`].
     #[error(
         "XML syntax or deserialisation error{}: {message}",
