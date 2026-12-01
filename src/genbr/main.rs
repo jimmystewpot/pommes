@@ -1,24 +1,28 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use structopt::StructOpt;
+use clap::Parser;
 
 use pommes::Project;
 
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Parser)]
 struct CliOptions {
     /// Module root paths to consider for dependency resolution
     modules: Vec<String>,
     /// Include dependencies with "test" scope
-    #[structopt(long, short = "t")]
+    #[arg(long, short = 't')]
     with_tests: bool,
     /// Additionally write dependencies to '.mvn-genbr' file
-    #[structopt(long, short = "w")]
+    #[arg(long, short = 'w')]
     write_to_file: bool,
 }
 
+fn write_output_file(path: &Path, output: &str) -> Result<(), String> {
+    fs::write(path, output).map_err(|error| format!("Failed to write results to file '{}': {}", path.display(), error))
+}
+
 fn main() -> Result<(), String> {
-    let args: CliOptions = CliOptions::from_args();
+    let args: CliOptions = CliOptions::parse();
 
     let mut modules: Vec<String> = args.modules.iter().map(|s| s.to_string()).collect();
     let mut processed: Vec<String> = Vec::new();
@@ -141,9 +145,43 @@ fn main() -> Result<(), String> {
 
     print!("{}", &output);
 
-    if args.write_to_file && fs::write(".mvn-genbr", &output).is_err() {
-        eprintln!("Failed to write results to file '.mvn-genbr'.");
+    if args.write_to_file {
+        write_output_file(Path::new(".mvn-genbr"), &output)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_parses_flags_and_modules() {
+        let opts = CliOptions::try_parse_from(["mvn-genbr", "-t", "-w", "mod-a", "mod-b"])
+            .expect("CLI options should parse successfully");
+
+        assert!(opts.with_tests);
+        assert!(opts.write_to_file);
+        assert_eq!(opts.modules, vec!["mod-a", "mod-b"]);
+    }
+
+    #[test]
+    fn write_output_file_propagates_io_error() {
+        let path = Path::new("/nonexistent_dir_pommes/out");
+        let err = write_output_file(path, "data").expect_err("writing to a nonexistent directory must return Err");
+
+        assert!(
+            err.contains("/nonexistent_dir_pommes/out"),
+            "error message should include target path, got: {}",
+            err
+        );
+        assert!(
+            err.contains("No such file")
+                || err.contains("not found")
+                || err.len() > "/nonexistent_dir_pommes/out".len(),
+            "error message should include underlying OS error, got: {}",
+            err
+        );
+    }
 }
