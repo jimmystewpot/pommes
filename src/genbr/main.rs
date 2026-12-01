@@ -46,6 +46,24 @@ fn read_pom_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
     String::from_utf8(buf).map_err(|error| format!("POM file '{}' is not valid UTF-8: {}", path.display(), error))
 }
 
+fn is_valid_maven_coordinate(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_coordinate(module: &str, field: &str, value: &str, mod_error: &mut ModuleErrors) -> bool {
+    if is_valid_maven_coordinate(value) {
+        true
+    } else {
+        mod_error.push((module.to_string(), format!("Invalid {}: {:?}", field, value)));
+        false
+    }
+}
+
 fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(ArtifactList, ArtifactList), ModuleErrors> {
     let mut queue: VecDeque<(PathBuf, PathBuf)> = VecDeque::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
@@ -125,14 +143,25 @@ fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(Arti
             },
         };
 
-        match (&project.group_id, &project.parent) {
-            (Some(group_id), _) => provided.push((group_id.to_string(), project.artifact_id.to_string())),
-            (None, Some(parent)) => provided.push((parent.group_id.to_string(), project.artifact_id.to_string())),
+        let project_group_id = match (&project.group_id, &project.parent) {
+            (Some(group_id), _) => group_id.as_str(),
+            (None, Some(parent)) => parent.group_id.as_str(),
             (None, None) => {
                 mod_error.push((module_label, String::from("Unable to determine groupId.")));
                 continue;
             },
         };
+
+        let project_group_ok = validate_coordinate(&module_label, "project groupId", project_group_id, &mut mod_error);
+        let project_artifact_ok = validate_coordinate(
+            &module_label,
+            "project artifactId",
+            &project.artifact_id,
+            &mut mod_error,
+        );
+        if project_group_ok && project_artifact_ok {
+            provided.push((project_group_id.to_string(), project.artifact_id.to_string()));
+        }
 
         let mut profile_modules: Vec<String> = Vec::new();
 
@@ -149,7 +178,12 @@ fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(Arti
         }
 
         if let Some(parent) = &project.parent {
-            dependencies.push((parent.group_id.to_string(), parent.artifact_id.to_string()));
+            let group_ok = validate_coordinate(&module_label, "parent groupId", &parent.group_id, &mut mod_error);
+            let artifact_ok =
+                validate_coordinate(&module_label, "parent artifactId", &parent.artifact_id, &mut mod_error);
+            if group_ok && artifact_ok {
+                dependencies.push((parent.group_id.to_string(), parent.artifact_id.to_string()));
+            }
         }
 
         if let Some(deps) = &project.dependencies {
@@ -164,14 +198,25 @@ fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(Arti
                     }
                 }
 
-                dependencies.push((dep.group_id.to_string(), dep.artifact_id.to_string()));
+                let group_ok = validate_coordinate(&module_label, "dependency groupId", &dep.group_id, &mut mod_error);
+                let artifact_ok =
+                    validate_coordinate(&module_label, "dependency artifactId", &dep.artifact_id, &mut mod_error);
+                if group_ok && artifact_ok {
+                    dependencies.push((dep.group_id.to_string(), dep.artifact_id.to_string()));
+                }
             }
         }
 
         if let Some(build) = &project.build {
             if let Some(plugins) = &build.plugins {
                 for plugin in &plugins.plugins {
-                    dependencies.push((plugin.group_id.to_string(), plugin.artifact_id.to_string()));
+                    let group_ok =
+                        validate_coordinate(&module_label, "plugin groupId", &plugin.group_id, &mut mod_error);
+                    let artifact_ok =
+                        validate_coordinate(&module_label, "plugin artifactId", &plugin.artifact_id, &mut mod_error);
+                    if group_ok && artifact_ok {
+                        dependencies.push((plugin.group_id.to_string(), plugin.artifact_id.to_string()));
+                    }
                 }
             }
         }
@@ -733,5 +778,162 @@ mod tests {
 
         let exact = read_pom_bounded(&file_path, limit + 1).expect("file exactly at max_bytes limit should succeed");
         assert_eq!(exact.len(), (limit + 1) as usize);
+    }
+
+    #[test]
+    fn maven_coordinate_validation_accepts_valid_and_rejects_invalid_values() {
+        for valid in &["org.apache.maven", "junit-jupiter_5.10", "a1"] {
+            assert!(
+                is_valid_maven_coordinate(valid),
+                "expected valid Maven coordinate: {:?}",
+                valid
+            );
+        }
+
+        for invalid in &[
+            "",
+            ".",
+            "..",
+            "foo\nbar",
+            "foo\rbar",
+            "foo) bar",
+            "foo:bar",
+            "${project.groupId}",
+            "foo/bar",
+            "foo\x1b[31m",
+            "café",
+        ] {
+            assert!(
+                !is_valid_maven_coordinate(invalid),
+                "expected invalid Maven coordinate to be rejected: {:?}",
+                invalid
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_build_requires_rejects_injected_newline_in_artifact_id() {
+        let tmp = TempDir::new("coord-newline");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            "<project>\n\
+                <modelVersion>4.0.0</modelVersion>\n\
+                <groupId>com.example</groupId>\n\
+                <artifactId>good-proj</artifactId>\n\
+                <version>1.0.0</version>\n\
+                <dependencies>\n\
+                    <dependency>\n\
+                        <groupId>org.dep</groupId>\n\
+                        <artifactId>bad\nBuildRequires: evil</artifactId>\n\
+                    </dependency>\n\
+                </dependencies>\n\
+            </project>",
+        );
+
+        let errors = resolve_build_requires(vec![root], false)
+            .expect_err("injected newline in dependency artifactId must return Err");
+
+        assert!(
+            !errors.is_empty(),
+            "expected at least one validation error, got empty list"
+        );
+        for (_, msg) in &errors {
+            assert!(
+                !msg.contains('\n'),
+                "error message must escape newlines via Debug formatting, got: {:?}",
+                msg
+            );
+        }
+        assert!(
+            errors.iter().any(|(_, msg)| msg.contains("\\n")),
+            "expected escaped newline in error message, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn resolve_build_requires_rejects_invalid_group_ids_across_all_pom_sections() {
+        let cases = [
+            (
+                "project",
+                r#"<project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example:bad</groupId>
+                    <artifactId>my-app</artifactId>
+                    <version>1.0.0</version>
+                </project>"#,
+            ),
+            (
+                "parent",
+                r#"<project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>com.evil/parent</groupId>
+                        <artifactId>parent-pom</artifactId>
+                        <version>1.0.0</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>child-app</artifactId>
+                </project>"#,
+            ),
+            (
+                "dependency",
+                r#"<project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>my-app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>${project.groupId}</groupId>
+                            <artifactId>dep-a</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>"#,
+            ),
+            (
+                "plugin",
+                r#"<project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>my-app</artifactId>
+                    <version>1.0.0</version>
+                    <build>
+                        <plugins>
+                            <plugin>
+                                <groupId>org.bad) plugin</groupId>
+                                <artifactId>my-plugin</artifactId>
+                            </plugin>
+                        </plugins>
+                    </build>
+                </project>"#,
+            ),
+        ];
+
+        for (label, pom) in &cases {
+            let tmp = TempDir::new(label);
+            let root = tmp.path().join("root");
+            write_test_file(&root.join("pom.xml"), pom);
+
+            let errors = resolve_build_requires(vec![root], false)
+                .expect_err("invalid groupId must cause resolve_build_requires to return Err");
+
+            assert!(
+                errors.iter().any(|(_, msg)| msg.contains("Invalid")),
+                "case '{}' expected Invalid coordinate error, got: {:?}",
+                label,
+                errors
+            );
+            for (_, msg) in &errors {
+                assert!(
+                    !msg.contains('\n'),
+                    "case '{}' error message must not contain raw newlines, got: {:?}",
+                    label,
+                    msg
+                );
+            }
+        }
     }
 }
