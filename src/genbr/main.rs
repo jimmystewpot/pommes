@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use pommes::Project;
+use pommes::{InterpolationLimits, Project, PropertyContext};
 
 const MAX_POM_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_MODULES: usize = 4_096;
@@ -86,6 +86,29 @@ fn validate_coordinate(module: &str, field: &str, value: &str, mod_error: &mut M
     } else {
         mod_error.push((module.to_string(), format!("Invalid {field}: {value:?}")));
         false
+    }
+}
+
+fn resolve_and_validate_coordinate(
+    prop_ctx: &PropertyContext<'_>,
+    limits: &InterpolationLimits,
+    module: &str,
+    field: &str,
+    raw: &str,
+    mod_error: &mut ModuleErrors,
+) -> Option<String> {
+    let resolved = match prop_ctx.resolve(raw, limits) {
+        Ok(value) => value,
+        Err(error) => {
+            mod_error.push((module.to_owned(), format!("Failed to interpolate {field}: {error}")));
+            return None;
+        },
+    };
+
+    if validate_coordinate(module, field, &resolved, mod_error) {
+        Some(resolved.into_owned())
+    } else {
+        None
     }
 }
 
@@ -208,20 +231,52 @@ impl ResolverState {
             },
         };
 
-        self.collect_project(project, &module_label, root_dir, &canonical_dir, with_tests);
+        self.collect_project(&project, &module_label, root_dir, &canonical_dir, with_tests);
+    }
+
+    fn record_interpolated_dependency(
+        &mut self,
+        prop_ctx: &PropertyContext<'_>,
+        limits: &InterpolationLimits,
+        module_label: &str,
+        kind: &str,
+        raw_group_id: &str,
+        raw_artifact_id: &str,
+    ) {
+        let group_field = format!("{kind} groupId");
+        let artifact_field = format!("{kind} artifactId");
+        let group_id = resolve_and_validate_coordinate(
+            prop_ctx,
+            limits,
+            module_label,
+            &group_field,
+            raw_group_id,
+            &mut self.mod_error,
+        );
+        let artifact_id = resolve_and_validate_coordinate(
+            prop_ctx,
+            limits,
+            module_label,
+            &artifact_field,
+            raw_artifact_id,
+            &mut self.mod_error,
+        );
+        if let (Some(group_id), Some(artifact_id)) = (group_id, artifact_id) {
+            self.dependencies.insert((group_id, artifact_id));
+        }
     }
 
     fn collect_project(
         &mut self,
-        project: Project,
+        project: &Project,
         module_label: &str,
         root_dir: &Path,
         canonical_dir: &Path,
         with_tests: bool,
     ) {
-        let project_group_id = match (project.group_id, project.parent.as_ref()) {
+        let project_group_id = match (project.group_id.as_deref(), project.parent.as_ref()) {
             (Some(group_id), _) => group_id,
-            (None, Some(parent)) => parent.group_id.clone(),
+            (None, Some(parent)) => parent.group_id.as_str(),
             (None, None) => {
                 self.mod_error
                     .push((module_label.to_owned(), String::from("Unable to determine groupId.")));
@@ -230,7 +285,7 @@ impl ResolverState {
         };
 
         let project_group_ok =
-            validate_coordinate(module_label, "project groupId", &project_group_id, &mut self.mod_error);
+            validate_coordinate(module_label, "project groupId", project_group_id, &mut self.mod_error);
         let project_artifact_ok = validate_coordinate(
             module_label,
             "project artifactId",
@@ -238,10 +293,14 @@ impl ResolverState {
             &mut self.mod_error,
         );
         if project_group_ok && project_artifact_ok {
-            self.provided.insert((project_group_id, project.artifact_id));
+            self.provided
+                .insert((project_group_id.to_owned(), project.artifact_id.clone()));
         }
 
-        if let Some(parent) = project.parent {
+        let prop_ctx = PropertyContext::from_project(project);
+        let interp_limits = InterpolationLimits::default();
+
+        if let Some(parent) = &project.parent {
             let group_ok = validate_coordinate(module_label, "parent groupId", &parent.group_id, &mut self.mod_error);
             let artifact_ok = validate_coordinate(
                 module_label,
@@ -250,67 +309,63 @@ impl ResolverState {
                 &mut self.mod_error,
             );
             if group_ok && artifact_ok {
-                self.dependencies.insert((parent.group_id, parent.artifact_id));
+                self.dependencies
+                    .insert((parent.group_id.clone(), parent.artifact_id.clone()));
             }
         }
 
-        if let Some(deps) = project.dependencies {
-            for dep in deps.dependencies {
+        if let Some(deps) = &project.dependencies {
+            for dep in &deps.dependencies {
                 if let Some(scope) = dep.scope.as_deref() {
                     if (scope == "test" && !with_tests) || scope == "provided" {
                         continue;
                     }
                 }
 
-                let group_ok =
-                    validate_coordinate(module_label, "dependency groupId", &dep.group_id, &mut self.mod_error);
-                let artifact_ok = validate_coordinate(
+                self.record_interpolated_dependency(
+                    &prop_ctx,
+                    &interp_limits,
                     module_label,
-                    "dependency artifactId",
+                    "dependency",
+                    &dep.group_id,
                     &dep.artifact_id,
-                    &mut self.mod_error,
                 );
-                if group_ok && artifact_ok {
-                    self.dependencies.insert((dep.group_id, dep.artifact_id));
-                }
             }
         }
 
-        if let Some(build) = project.build {
-            if let Some(plugins) = build.plugins {
-                for plugin in plugins.plugins {
-                    let group_ok =
-                        validate_coordinate(module_label, "plugin groupId", &plugin.group_id, &mut self.mod_error);
-                    let artifact_ok = validate_coordinate(
+        if let Some(build) = &project.build {
+            if let Some(plugins) = &build.plugins {
+                for plugin in &plugins.plugins {
+                    self.record_interpolated_dependency(
+                        &prop_ctx,
+                        &interp_limits,
                         module_label,
-                        "plugin artifactId",
+                        "plugin",
+                        &plugin.group_id,
                         &plugin.artifact_id,
-                        &mut self.mod_error,
                     );
-                    if group_ok && artifact_ok {
-                        self.dependencies.insert((plugin.group_id, plugin.artifact_id));
-                    }
                 }
             }
         }
 
-        if let Some(mods) = project.modules {
-            for module in mods.modules {
+        if let Some(mods) = &project.modules {
+            for module in &mods.modules {
                 if !self.enqueue_module(root_dir, canonical_dir.join(module), module_label) {
                     break;
                 }
             }
         }
 
-        if let Some(profiles) = project.profiles {
-            for profile in profiles.profiles {
+        if let Some(profiles) = &project.profiles {
+            for profile in &profiles.profiles {
                 if profile
                     .activation
+                    .as_ref()
                     .and_then(|activation| activation.active_by_default)
                     .unwrap_or(false)
                 {
-                    if let Some(modules) = profile.modules {
-                        for module in modules.modules {
+                    if let Some(modules) = &profile.modules {
+                        for module in &modules.modules {
                             if !self.enqueue_module(root_dir, canonical_dir.join(module), module_label) {
                                 return;
                             }
@@ -1008,7 +1063,7 @@ mod tests {
                     <version>1.0.0</version>
                     <dependencies>
                         <dependency>
-                            <groupId>${project.groupId}</groupId>
+                            <groupId>${missing.group}</groupId>
                             <artifactId>dep-a</artifactId>
                         </dependency>
                     </dependencies>
@@ -1270,7 +1325,7 @@ mod tests {
         let canonical_root = fs::canonicalize(&root).expect("failed to canonicalize root");
         let project: Project = serde_xml_rs::from_str(&root_pom).expect("failed to parse root POM");
         let mut state = ResolverState::new(MAX_MODULES, MAX_QUEUE_LEN);
-        state.collect_project(project, "root", &canonical_root, &canonical_root, false);
+        state.collect_project(&project, "root", &canonical_root, &canonical_root, false);
 
         assert_eq!(
             state.queue.len(),
@@ -1377,6 +1432,120 @@ mod tests {
         assert!(
             errors.iter().any(|(_, msg)| msg.contains("queue limit")),
             "expected queue limit error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn interpolated_dependency_and_plugin_coordinates_resolve_cleanly() {
+        let tmp = TempDir::new("interp-valid");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <properties>
+                    <custom.plugin.group>org.custom.plugins</custom.plugin.group>
+                    <custom.artifact>helper-lib</custom.artifact>
+                </properties>
+                <dependencies>
+                    <dependency>
+                        <groupId>${project.groupId}</groupId>
+                        <artifactId>${custom.artifact}</artifactId>
+                    </dependency>
+                </dependencies>
+                <build>
+                    <plugins>
+                        <plugin>
+                            <groupId>${custom.plugin.group}</groupId>
+                            <artifactId>demo-maven-plugin</artifactId>
+                        </plugin>
+                    </plugins>
+                </build>
+            </project>"#,
+        );
+
+        let (deps, _provided) =
+            resolve_build_requires(vec![root], false).expect("interpolated coordinates should resolve cleanly");
+
+        assert!(
+            deps.contains(&(String::from("com.example"), String::from("helper-lib"))),
+            "expected interpolated dependency in {:?}",
+            deps
+        );
+        assert!(
+            deps.contains(&(String::from("org.custom.plugins"), String::from("demo-maven-plugin"))),
+            "expected interpolated plugin in {:?}",
+            deps
+        );
+    }
+
+    #[test]
+    fn unresolved_property_in_group_id_fails_coordinate_validation() {
+        let tmp = TempDir::new("interp-unresolved");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>${missing.group}</groupId>
+                        <artifactId>dep-a</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        let errors = resolve_build_requires(vec![root], false)
+            .expect_err("unresolved property in dependency groupId must fail validation");
+
+        assert!(
+            errors.iter().any(|(_, msg)| msg.contains("Invalid")),
+            "expected Invalid coordinate error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn cyclic_property_in_group_id_records_interpolation_error() {
+        let tmp = TempDir::new("interp-cycle");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <properties>
+                    <loop.a>${loop.b}</loop.a>
+                    <loop.b>${loop.a}</loop.b>
+                </properties>
+                <dependencies>
+                    <dependency>
+                        <groupId>${loop.a}</groupId>
+                        <artifactId>dep-a</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        let errors = resolve_build_requires(vec![root], false)
+            .expect_err("cyclic property in dependency groupId must record an interpolation error");
+
+        assert!(
+            errors.iter().any(|(_, msg)| msg.contains("cyclic")),
+            "expected cyclic interpolation error in mod_error, got: {:?}",
             errors
         );
     }
