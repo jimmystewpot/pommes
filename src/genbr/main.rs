@@ -1,4 +1,5 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,9 @@ use pommes::Project;
 
 const MAX_POM_BYTES: u64 = 10 * 1024 * 1024;
 
-type ArtifactList = Vec<(String, String)>;
+type Coordinate = (String, String);
+type DependencySet = BTreeSet<Coordinate>;
+type ProvidedSet = HashSet<Coordinate>;
 type ModuleErrors = Vec<(String, String)>;
 
 #[derive(Debug, Parser)]
@@ -59,39 +62,34 @@ fn validate_coordinate(module: &str, field: &str, value: &str, mod_error: &mut M
     if is_valid_maven_coordinate(value) {
         true
     } else {
-        mod_error.push((module.to_string(), format!("Invalid {}: {:?}", field, value)));
+        mod_error.push((module.to_string(), format!("Invalid {field}: {value:?}")));
         false
     }
 }
 
-fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(ArtifactList, ArtifactList), ModuleErrors> {
-    let mut queue: VecDeque<(PathBuf, PathBuf)> = VecDeque::new();
-    let mut visited: HashSet<PathBuf> = HashSet::new();
+#[derive(Default)]
+struct ResolverState {
+    queue: VecDeque<(PathBuf, PathBuf)>,
+    visited: HashSet<PathBuf>,
+    provided: ProvidedSet,
+    dependencies: DependencySet,
+    mod_error: ModuleErrors,
+}
 
-    let mut provided: ArtifactList = Vec::new();
-    let mut dependencies: ArtifactList = Vec::new();
-    let mut mod_error: ModuleErrors = Vec::new();
-
-    for root in roots {
-        match fs::canonicalize(&root) {
-            Ok(canonical_root) => queue.push_back((canonical_root.clone(), canonical_root)),
-            Err(error) => mod_error.push((root.display().to_string(), error.to_string())),
-        }
-    }
-
-    while let Some((root_dir, current_dir)) = queue.pop_front() {
+impl ResolverState {
+    fn process_module(&mut self, root_dir: &Path, current_dir: &Path, with_tests: bool) {
         let module_label = current_dir.display().to_string();
 
-        let canonical_dir = match fs::canonicalize(&current_dir) {
+        let canonical_dir = match fs::canonicalize(current_dir) {
             Ok(dir) => dir,
             Err(error) => {
-                mod_error.push((module_label, error.to_string()));
-                continue;
+                self.mod_error.push((module_label, error.to_string()));
+                return;
             },
         };
 
-        if !canonical_dir.starts_with(&root_dir) {
-            mod_error.push((
+        if !canonical_dir.starts_with(root_dir) {
+            self.mod_error.push((
                 module_label,
                 format!(
                     "Module path '{}' escapes root directory '{}'.",
@@ -99,20 +97,20 @@ fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(Arti
                     root_dir.display()
                 ),
             ));
-            continue;
+            return;
         }
 
         let pom_path = canonical_dir.join("pom.xml");
         let canonical_pom = match fs::canonicalize(&pom_path) {
             Ok(pom) => pom,
             Err(error) => {
-                mod_error.push((module_label, error.to_string()));
-                continue;
+                self.mod_error.push((module_label, error.to_string()));
+                return;
             },
         };
 
-        if !canonical_pom.starts_with(&root_dir) {
-            mod_error.push((
+        if !canonical_pom.starts_with(root_dir) {
+            self.mod_error.push((
                 module_label,
                 format!(
                     "POM path '{}' escapes root directory '{}'.",
@@ -120,152 +118,192 @@ fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(Arti
                     root_dir.display()
                 ),
             ));
-            continue;
+            return;
         }
 
-        if !visited.insert(canonical_pom.clone()) {
-            continue;
+        if !self.visited.insert(canonical_pom.clone()) {
+            return;
         }
 
         let contents = match read_pom_bounded(&canonical_pom, MAX_POM_BYTES) {
             Ok(contents) => contents,
             Err(error) => {
-                mod_error.push((module_label, error));
-                continue;
+                self.mod_error.push((module_label, error));
+                return;
             },
         };
 
         let project: Project = match serde_xml_rs::from_str(&contents) {
             Ok(project) => project,
             Err(error) => {
-                mod_error.push((module_label, error.to_string()));
-                continue;
+                self.mod_error.push((module_label, error.to_string()));
+                return;
             },
         };
 
-        let project_group_id = match (&project.group_id, &project.parent) {
-            (Some(group_id), _) => group_id.as_str(),
-            (None, Some(parent)) => parent.group_id.as_str(),
+        self.collect_project(project, &module_label, root_dir, &canonical_dir, with_tests);
+    }
+
+    fn collect_project(
+        &mut self,
+        project: Project,
+        module_label: &str,
+        root_dir: &Path,
+        canonical_dir: &Path,
+        with_tests: bool,
+    ) {
+        let project_group_id = match (project.group_id, project.parent.as_ref()) {
+            (Some(group_id), _) => group_id,
+            (None, Some(parent)) => parent.group_id.clone(),
             (None, None) => {
-                mod_error.push((module_label, String::from("Unable to determine groupId.")));
-                continue;
+                self.mod_error
+                    .push((module_label.to_owned(), String::from("Unable to determine groupId.")));
+                return;
             },
         };
 
-        let project_group_ok = validate_coordinate(&module_label, "project groupId", project_group_id, &mut mod_error);
+        let project_group_ok =
+            validate_coordinate(module_label, "project groupId", &project_group_id, &mut self.mod_error);
         let project_artifact_ok = validate_coordinate(
-            &module_label,
+            module_label,
             "project artifactId",
             &project.artifact_id,
-            &mut mod_error,
+            &mut self.mod_error,
         );
         if project_group_ok && project_artifact_ok {
-            provided.push((project_group_id.to_string(), project.artifact_id.to_string()));
+            self.provided.insert((project_group_id, project.artifact_id));
         }
 
-        let mut profile_modules: Vec<String> = Vec::new();
+        if let Some(parent) = project.parent {
+            let group_ok = validate_coordinate(module_label, "parent groupId", &parent.group_id, &mut self.mod_error);
+            let artifact_ok = validate_coordinate(
+                module_label,
+                "parent artifactId",
+                &parent.artifact_id,
+                &mut self.mod_error,
+            );
+            if group_ok && artifact_ok {
+                self.dependencies.insert((parent.group_id, parent.artifact_id));
+            }
+        }
 
-        if let Some(profiles) = &project.profiles {
-            for profile in &profiles.profiles {
-                if let Some(activation) = &profile.activation {
-                    if let Some(true) = activation.active_by_default {
-                        if let Some(modules) = &profile.modules {
-                            profile_modules.extend(modules.modules.clone());
+        if let Some(deps) = project.dependencies {
+            for dep in deps.dependencies {
+                if let Some(scope) = dep.scope.as_deref() {
+                    if (scope == "test" && !with_tests) || scope == "provided" {
+                        continue;
+                    }
+                }
+
+                let group_ok =
+                    validate_coordinate(module_label, "dependency groupId", &dep.group_id, &mut self.mod_error);
+                let artifact_ok = validate_coordinate(
+                    module_label,
+                    "dependency artifactId",
+                    &dep.artifact_id,
+                    &mut self.mod_error,
+                );
+                if group_ok && artifact_ok {
+                    self.dependencies.insert((dep.group_id, dep.artifact_id));
+                }
+            }
+        }
+
+        if let Some(build) = project.build {
+            if let Some(plugins) = build.plugins {
+                for plugin in plugins.plugins {
+                    let group_ok =
+                        validate_coordinate(module_label, "plugin groupId", &plugin.group_id, &mut self.mod_error);
+                    let artifact_ok = validate_coordinate(
+                        module_label,
+                        "plugin artifactId",
+                        &plugin.artifact_id,
+                        &mut self.mod_error,
+                    );
+                    if group_ok && artifact_ok {
+                        self.dependencies.insert((plugin.group_id, plugin.artifact_id));
+                    }
+                }
+            }
+        }
+
+        if let Some(mods) = project.modules {
+            for module in mods.modules {
+                self.queue
+                    .push_back((root_dir.to_path_buf(), canonical_dir.join(module)));
+            }
+        }
+
+        if let Some(profiles) = project.profiles {
+            for profile in profiles.profiles {
+                if profile
+                    .activation
+                    .and_then(|activation| activation.active_by_default)
+                    .unwrap_or(false)
+                {
+                    if let Some(modules) = profile.modules {
+                        for module in modules.modules {
+                            self.queue
+                                .push_back((root_dir.to_path_buf(), canonical_dir.join(module)));
                         }
                     }
                 }
             }
         }
+    }
+}
 
-        if let Some(parent) = &project.parent {
-            let group_ok = validate_coordinate(&module_label, "parent groupId", &parent.group_id, &mut mod_error);
-            let artifact_ok =
-                validate_coordinate(&module_label, "parent artifactId", &parent.artifact_id, &mut mod_error);
-            if group_ok && artifact_ok {
-                dependencies.push((parent.group_id.to_string(), parent.artifact_id.to_string()));
-            }
-        }
+fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(DependencySet, ProvidedSet), ModuleErrors> {
+    let mut state = ResolverState::default();
 
-        if let Some(deps) = &project.dependencies {
-            for dep in &deps.dependencies {
-                if let Some(scope) = &dep.scope {
-                    if scope == "test" && !with_tests {
-                        continue;
-                    }
-
-                    if scope == "provided" {
-                        continue;
-                    }
-                }
-
-                let group_ok = validate_coordinate(&module_label, "dependency groupId", &dep.group_id, &mut mod_error);
-                let artifact_ok =
-                    validate_coordinate(&module_label, "dependency artifactId", &dep.artifact_id, &mut mod_error);
-                if group_ok && artifact_ok {
-                    dependencies.push((dep.group_id.to_string(), dep.artifact_id.to_string()));
-                }
-            }
-        }
-
-        if let Some(build) = &project.build {
-            if let Some(plugins) = &build.plugins {
-                for plugin in &plugins.plugins {
-                    let group_ok =
-                        validate_coordinate(&module_label, "plugin groupId", &plugin.group_id, &mut mod_error);
-                    let artifact_ok =
-                        validate_coordinate(&module_label, "plugin artifactId", &plugin.artifact_id, &mut mod_error);
-                    if group_ok && artifact_ok {
-                        dependencies.push((plugin.group_id.to_string(), plugin.artifact_id.to_string()));
-                    }
-                }
-            }
-        }
-
-        if let Some(mods) = &project.modules {
-            for module in &mods.modules {
-                queue.push_back((root_dir.clone(), canonical_dir.join(module)));
-            }
-        }
-
-        for module in profile_modules {
-            queue.push_back((root_dir.clone(), canonical_dir.join(module)));
+    for root in roots {
+        match fs::canonicalize(&root) {
+            Ok(canonical_root) => state.queue.push_back((canonical_root.clone(), canonical_root)),
+            Err(error) => state.mod_error.push((root.display().to_string(), error.to_string())),
         }
     }
 
-    if !mod_error.is_empty() {
-        return Err(mod_error);
+    while let Some((root_dir, current_dir)) = state.queue.pop_front() {
+        state.process_module(&root_dir, &current_dir, with_tests);
     }
 
-    Ok((dependencies, provided))
+    if !state.mod_error.is_empty() {
+        return Err(state.mod_error);
+    }
+
+    Ok((state.dependencies, state.provided))
+}
+
+fn format_build_requires(dependencies: &DependencySet, provided: &ProvidedSet) -> String {
+    let mut output = String::with_capacity(dependencies.len() * 32);
+
+    for dep in dependencies {
+        if !provided.contains(dep) {
+            let _ = writeln!(output, "mvn({}:{})", dep.0, dep.1);
+        }
+    }
+
+    output
 }
 
 fn main() -> Result<(), String> {
     let args: CliOptions = CliOptions::parse();
-    let roots: Vec<PathBuf> = args.modules.iter().map(PathBuf::from).collect();
+    let roots: Vec<PathBuf> = args.modules.into_iter().map(PathBuf::from).collect();
 
-    let (mut dependencies, provided) = match resolve_build_requires(roots, args.with_tests) {
+    let (dependencies, provided) = match resolve_build_requires(roots, args.with_tests) {
         Ok(resolved) => resolved,
         Err(mod_error) => {
             for (module, error) in mod_error {
-                eprintln!("Failed to process module {}: {}", module, error);
+                eprintln!("Failed to process module {module}: {error}");
             }
 
             return Err(String::from("Failed to parse some POM files."));
         },
     };
 
-    dependencies.sort();
-    dependencies.dedup_by(|a, b| a == b);
+    let output = format_build_requires(&dependencies, &provided);
 
-    let mut output = String::new();
-
-    for dep in dependencies {
-        if !provided.contains(&dep) {
-            output.push_str(&format!("mvn({}:{})\n", dep.0, dep.1));
-        }
-    }
-
-    print!("{}", output);
+    print!("{output}");
 
     if args.write_to_file {
         write_output_file(Path::new(".mvn-genbr"), &output)?;
@@ -935,5 +973,136 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn format_build_requires_filters_provided_and_sorts_lexicographically() {
+        let mut dependencies = BTreeSet::new();
+        dependencies.insert((String::from("org.zeta"), String::from("z-lib")));
+        dependencies.insert((String::from("com.example"), String::from("internal-mod")));
+        dependencies.insert((String::from("com.alpha"), String::from("b-lib")));
+        dependencies.insert((String::from("com.alpha"), String::from("a-lib")));
+
+        let mut provided = HashSet::new();
+        provided.insert((String::from("com.example"), String::from("internal-mod")));
+
+        let output = format_build_requires(&dependencies, &provided);
+        assert_eq!(
+            output,
+            "mvn(com.alpha:a-lib)\nmvn(com.alpha:b-lib)\nmvn(org.zeta:z-lib)\n"
+        );
+    }
+
+    #[test]
+    fn parent_inherited_group_id_populates_provided_and_dependencies() {
+        let tmp = TempDir::new("parent-group-inherit");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.example.parent</groupId>
+                    <artifactId>parent-pom</artifactId>
+                    <version>1.0.0</version>
+                </parent>
+                <artifactId>child-mod</artifactId>
+            </project>"#,
+        );
+
+        let (dependencies, provided) =
+            resolve_build_requires(vec![root], false).expect("child POM inheriting parent groupId should resolve");
+
+        assert!(
+            provided.contains(&(String::from("com.example.parent"), String::from("child-mod"))),
+            "expected inherited groupId in provided: {:?}",
+            provided
+        );
+        assert_eq!(provided.len(), 1);
+        assert!(
+            dependencies.contains(&(String::from("com.example.parent"), String::from("parent-pom"))),
+            "expected parent coordinate in dependencies: {:?}",
+            dependencies
+        );
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(
+            format_build_requires(&dependencies, &provided),
+            "mvn(com.example.parent:parent-pom)\n"
+        );
+    }
+
+    #[test]
+    fn duplicate_dependencies_across_sibling_modules_appear_once_sorted() {
+        let tmp = TempDir::new("dup-sibling-deps");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <modules>
+                    <module>mod-a</module>
+                    <module>mod-b</module>
+                </modules>
+            </project>"#,
+        );
+
+        write_test_file(
+            &root.join("mod-a/pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>root-proj</artifactId>
+                    <version>1.0.0</version>
+                </parent>
+                <artifactId>mod-a</artifactId>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.z</groupId>
+                        <artifactId>shared</artifactId>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.a</groupId>
+                        <artifactId>only-a</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        write_test_file(
+            &root.join("mod-b/pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>root-proj</artifactId>
+                    <version>1.0.0</version>
+                </parent>
+                <artifactId>mod-b</artifactId>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.z</groupId>
+                        <artifactId>shared</artifactId>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.m</groupId>
+                        <artifactId>only-b</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        let (dependencies, provided) =
+            resolve_build_requires(vec![root], false).expect("sibling modules with duplicate deps should resolve");
+
+        assert_eq!(
+            format_build_requires(&dependencies, &provided),
+            "mvn(org.a:only-a)\nmvn(org.m:only-b)\nmvn(org.z:shared)\n"
+        );
     }
 }
