@@ -7,6 +7,7 @@ use crate::Project;
 pub struct InterpolationLimits {
     pub max_depth: usize,
     pub max_output_len: usize,
+    pub max_expansions: usize,
 }
 
 impl Default for InterpolationLimits {
@@ -14,6 +15,7 @@ impl Default for InterpolationLimits {
         Self {
             max_depth: 16,
             max_output_len: 64 * 1024,
+            max_expansions: 1_024,
         }
     }
 }
@@ -27,6 +29,8 @@ pub enum InterpolationError {
     MaxDepthExceeded { limit: usize },
     #[error("Maven property interpolation exceeded maximum output length of {limit} bytes")]
     MaxOutputLengthExceeded { limit: usize },
+    #[error("Maven property interpolation exceeded maximum expansion count of {limit}")]
+    MaxExpansionsExceeded { limit: usize },
 }
 
 #[derive(Debug)]
@@ -104,20 +108,28 @@ impl<'a> PropertyContext<'a> {
     ///
     /// Returns [`InterpolationError::CyclicProperty`] if a cyclic property reference is
     /// encountered, [`InterpolationError::MaxDepthExceeded`] if nested expansion exceeds
-    /// `limits.max_depth`, or [`InterpolationError::MaxOutputLengthExceeded`] if the expanded
-    /// output exceeds `limits.max_output_len` bytes.
+    /// `limits.max_depth`, [`InterpolationError::MaxExpansionsExceeded`] if total property
+    /// expansions exceed `limits.max_expansions`, or
+    /// [`InterpolationError::MaxOutputLengthExceeded`] if the output exceeds
+    /// `limits.max_output_len` bytes.
     pub fn resolve<'b>(
         &self,
         input: &'b str,
         limits: &InterpolationLimits,
     ) -> Result<Cow<'b, str>, InterpolationError> {
         if !input.contains("${") {
+            if input.len() > limits.max_output_len {
+                return Err(InterpolationError::MaxOutputLengthExceeded {
+                    limit: limits.max_output_len,
+                });
+            }
             return Ok(Cow::Borrowed(input));
         }
 
         let mut output = String::with_capacity(input.len().min(limits.max_output_len));
         let mut active = Vec::new();
-        self.resolve_into(input, 0, &mut active, &mut output, limits)?;
+        let mut expansions = 0;
+        self.resolve_into(input, 0, &mut expansions, &mut active, &mut output, limits)?;
         Ok(Cow::Owned(output))
     }
 
@@ -125,6 +137,7 @@ impl<'a> PropertyContext<'a> {
         &'k self,
         input: &'k str,
         depth: usize,
+        expansions: &mut usize,
         active: &mut Vec<&'k str>,
         output: &mut String,
         limits: &InterpolationLimits,
@@ -154,9 +167,15 @@ impl<'a> PropertyContext<'a> {
                         limit: limits.max_depth,
                     });
                 }
+                if *expansions >= limits.max_expansions {
+                    return Err(InterpolationError::MaxExpansionsExceeded {
+                        limit: limits.max_expansions,
+                    });
+                }
+                *expansions += 1;
 
                 active.push(key);
-                let result = self.resolve_into(value, depth + 1, active, output, limits);
+                let result = self.resolve_into(value, depth + 1, expansions, active, output, limits);
                 active.pop();
                 result?;
             } else {
@@ -418,6 +437,7 @@ mod tests {
         let limits = InterpolationLimits {
             max_depth: 3,
             max_output_len: 1024,
+            ..InterpolationLimits::default()
         };
 
         let err = ctx
@@ -428,6 +448,7 @@ mod tests {
         let deeper_limits = InterpolationLimits {
             max_depth: 4,
             max_output_len: 1024,
+            ..InterpolationLimits::default()
         };
         assert_eq!(
             ctx.resolve("${p0}", &deeper_limits)
@@ -459,6 +480,7 @@ mod tests {
         let limits = InterpolationLimits {
             max_depth: 16,
             max_output_len: 128,
+            ..InterpolationLimits::default()
         };
 
         let err = ctx
@@ -487,6 +509,44 @@ mod tests {
             ctx.resolve("${missing}", &limits)
                 .expect("unresolved placeholder should remain verbatim"),
             "${missing}"
+        );
+    }
+
+    #[test]
+    fn plain_string_exceeding_max_output_len_returns_error() {
+        let project = sample_project();
+        let ctx = PropertyContext::from_project(&project);
+        let limits = InterpolationLimits {
+            max_output_len: 1,
+            ..InterpolationLimits::default()
+        };
+
+        let err = ctx
+            .resolve("abcd", &limits)
+            .expect_err("plain string exceeding max_output_len must fail");
+        assert_eq!(err, InterpolationError::MaxOutputLengthExceeded { limit: 1 });
+    }
+
+    #[test]
+    fn empty_string_expansion_dag_exceeding_max_expansions_returns_error() {
+        let mut project = Project::default();
+        for idx in 0..8 {
+            let next_ref = format!("${{p{}}}", idx + 1);
+            project.properties.insert(format!("p{}", idx), next_ref.repeat(10));
+        }
+        project.properties.insert(String::from("p8"), String::new());
+
+        let ctx = PropertyContext::from_project(&project);
+        let limits = InterpolationLimits::default();
+
+        let err = ctx
+            .resolve("${p0}", &limits)
+            .expect_err("empty-string exponential DAG must fail with MaxExpansionsExceeded");
+        assert_eq!(
+            err,
+            InterpolationError::MaxExpansionsExceeded {
+                limit: limits.max_expansions,
+            }
         );
     }
 }
