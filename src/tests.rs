@@ -58,9 +58,13 @@ fn de_project() {
         ..Default::default()
     };
 
-    let parsed: Project = serde_xml_rs::from_str(string).unwrap();
+    let parsed: Project = crate::parse_str(string).expect("sample project should parse");
 
     assert_eq!(parsed, expected);
+
+    let serialised = quick_xml::se::to_string(&parsed).expect("sample project should serialise");
+    let round_tripped = crate::parse_str(&serialised).expect("serialised sample project should re-parse");
+    assert_eq!(round_tripped, expected);
 }
 
 #[test]
@@ -90,7 +94,7 @@ fn de_dependency_management_with_bom_import() {
         </project>
     "#;
 
-    let parsed: Project = serde_xml_rs::from_str(xml).expect("POM with dependencyManagement should parse");
+    let parsed: Project = crate::parse_str(xml).expect("POM with dependencyManagement should parse");
     let dm = parsed
         .dependency_management
         .expect("dependency_management should be Some");
@@ -149,7 +153,7 @@ fn de_dependency_classifier_exclusions_system_path_and_helpers() {
         </project>
     "#;
 
-    let parsed: Project = serde_xml_rs::from_str(xml).expect("POM with full dependency fields should parse");
+    let parsed: Project = crate::parse_str(xml).expect("POM with full dependency fields should parse");
     let deps = parsed.dependencies.expect("dependencies should be Some").dependencies;
     assert_eq!(deps.len(), 2);
 
@@ -197,7 +201,7 @@ fn de_parent_relative_path_variants() {
             </parent>
         </project>
     "#;
-    let omitted: Project = serde_xml_rs::from_str(omitted_xml).expect("omitted relativePath should parse");
+    let omitted: Project = crate::parse_str(omitted_xml).expect("omitted relativePath should parse");
     assert_eq!(omitted.parent.expect("parent should be Some").relative_path, None);
 
     let empty_xml = r#"
@@ -212,7 +216,7 @@ fn de_parent_relative_path_variants() {
             </parent>
         </project>
     "#;
-    let empty: Project = serde_xml_rs::from_str(empty_xml).expect("empty relativePath should parse");
+    let empty: Project = crate::parse_str(empty_xml).expect("empty relativePath should parse");
     assert_eq!(
         empty.parent.expect("parent should be Some").relative_path.as_deref(),
         Some("")
@@ -230,7 +234,7 @@ fn de_parent_relative_path_variants() {
             </parent>
         </project>
     "#;
-    let custom: Project = serde_xml_rs::from_str(custom_xml).expect("custom relativePath should parse");
+    let custom: Project = crate::parse_str(custom_xml).expect("custom relativePath should parse");
     assert_eq!(
         custom.parent.expect("parent should be Some").relative_path.as_deref(),
         Some("../parent/pom.xml")
@@ -264,8 +268,7 @@ fn de_empty_management_and_xsd_optional_elements() {
         </project>
     "#;
 
-    let parsed: Project =
-        serde_xml_rs::from_str(xml).expect("POM with empty management and optional elements should parse");
+    let parsed: Project = crate::parse_str(xml).expect("POM with empty management and optional elements should parse");
     assert_eq!(
         parsed.dependency_management,
         Some(DependencyManagement { dependencies: None })
@@ -317,7 +320,7 @@ fn de_profile_with_properties_dependencies_and_build() {
         </project>
     "#;
 
-    let parsed: Project = serde_xml_rs::from_str(xml).expect("POM with rich profile should parse");
+    let parsed: Project = crate::parse_str(xml).expect("POM with rich profile should parse");
     let profiles = parsed.profiles.expect("profiles should be Some").profiles;
     assert_eq!(profiles.len(), 1);
 
