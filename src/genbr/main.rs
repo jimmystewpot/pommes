@@ -2,6 +2,8 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -9,6 +11,8 @@ use clap::Parser;
 use pommes::Project;
 
 const MAX_POM_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_MODULES: usize = 4_096;
+const MAX_QUEUE_LEN: usize = 16_384;
 
 type Coordinate = (String, String);
 type DependencySet = BTreeSet<Coordinate>;
@@ -32,7 +36,25 @@ fn write_output_file(path: &Path, output: &str) -> Result<(), String> {
 }
 
 fn read_pom_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let pre_meta = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !pre_meta.is_file() {
+        return Err(format!("POM path '{}' is not a regular file.", path.display()));
+    }
+
     let file = File::open(path).map_err(|error| error.to_string())?;
+    let post_meta = file.metadata().map_err(|error| error.to_string())?;
+    if !post_meta.is_file() {
+        return Err(format!("POM path '{}' is not a regular file.", path.display()));
+    }
+
+    #[cfg(unix)]
+    if (pre_meta.dev(), pre_meta.ino()) != (post_meta.dev(), post_meta.ino()) {
+        return Err(format!(
+            "POM file '{}' changed between metadata check and open (possible TOCTOU race).",
+            path.display()
+        ));
+    }
+
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -67,16 +89,51 @@ fn validate_coordinate(module: &str, field: &str, value: &str, mod_error: &mut M
     }
 }
 
-#[derive(Default)]
 struct ResolverState {
     queue: VecDeque<(PathBuf, PathBuf)>,
+    enqueued: HashSet<(PathBuf, PathBuf)>,
     visited: HashSet<PathBuf>,
     provided: ProvidedSet,
     dependencies: DependencySet,
     mod_error: ModuleErrors,
+    max_modules: usize,
+    max_queue_len: usize,
 }
 
 impl ResolverState {
+    fn new(max_modules: usize, max_queue_len: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            enqueued: HashSet::new(),
+            visited: HashSet::new(),
+            provided: ProvidedSet::new(),
+            dependencies: DependencySet::new(),
+            mod_error: ModuleErrors::new(),
+            max_modules,
+            max_queue_len,
+        }
+    }
+
+    fn enqueue_module(&mut self, root_dir: &Path, target_dir: PathBuf, module_label: &str) -> bool {
+        let key = (root_dir.to_path_buf(), target_dir);
+        if self.enqueued.contains(&key) {
+            return true;
+        }
+        if self.enqueued.len() >= self.max_queue_len {
+            self.mod_error.push((
+                module_label.to_owned(),
+                format!(
+                    "Module queue limit exceeded (maximum {} queued modules).",
+                    self.max_queue_len
+                ),
+            ));
+            return false;
+        }
+        self.enqueued.insert(key.clone());
+        self.queue.push_back(key);
+        true
+    }
+
     fn process_module(&mut self, root_dir: &Path, current_dir: &Path, with_tests: bool) {
         let module_label = current_dir.display().to_string();
 
@@ -121,9 +178,19 @@ impl ResolverState {
             return;
         }
 
-        if !self.visited.insert(canonical_pom.clone()) {
+        if self.visited.contains(&canonical_pom) {
             return;
         }
+
+        if self.visited.len() >= self.max_modules {
+            self.mod_error.push((
+                module_label,
+                format!("Module limit exceeded (maximum {} modules).", self.max_modules),
+            ));
+            return;
+        }
+
+        self.visited.insert(canonical_pom.clone());
 
         let contents = match read_pom_bounded(&canonical_pom, MAX_POM_BYTES) {
             Ok(contents) => contents,
@@ -229,8 +296,9 @@ impl ResolverState {
 
         if let Some(mods) = project.modules {
             for module in mods.modules {
-                self.queue
-                    .push_back((root_dir.to_path_buf(), canonical_dir.join(module)));
+                if !self.enqueue_module(root_dir, canonical_dir.join(module), module_label) {
+                    break;
+                }
             }
         }
 
@@ -243,8 +311,9 @@ impl ResolverState {
                 {
                     if let Some(modules) = profile.modules {
                         for module in modules.modules {
-                            self.queue
-                                .push_back((root_dir.to_path_buf(), canonical_dir.join(module)));
+                            if !self.enqueue_module(root_dir, canonical_dir.join(module), module_label) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -254,11 +323,25 @@ impl ResolverState {
 }
 
 fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(DependencySet, ProvidedSet), ModuleErrors> {
-    let mut state = ResolverState::default();
+    resolve_build_requires_with_limits(roots, with_tests, MAX_MODULES, MAX_QUEUE_LEN)
+}
+
+fn resolve_build_requires_with_limits(
+    roots: Vec<PathBuf>,
+    with_tests: bool,
+    max_modules: usize,
+    max_queue_len: usize,
+) -> Result<(DependencySet, ProvidedSet), ModuleErrors> {
+    let mut state = ResolverState::new(max_modules, max_queue_len);
 
     for root in roots {
         match fs::canonicalize(&root) {
-            Ok(canonical_root) => state.queue.push_back((canonical_root.clone(), canonical_root)),
+            Ok(canonical_root) => {
+                let label = root.display().to_string();
+                if !state.enqueue_module(&canonical_root, canonical_root.clone(), &label) {
+                    break;
+                }
+            },
             Err(error) => state.mod_error.push((root.display().to_string(), error.to_string())),
         }
     }
@@ -275,7 +358,7 @@ fn resolve_build_requires(roots: Vec<PathBuf>, with_tests: bool) -> Result<(Depe
 }
 
 fn format_build_requires(dependencies: &DependencySet, provided: &ProvidedSet) -> String {
-    let mut output = String::with_capacity(dependencies.len() * 32);
+    let mut output = String::with_capacity(dependencies.len().saturating_mul(32));
 
     for dep in dependencies {
         if !provided.contains(dep) {
@@ -1103,6 +1186,198 @@ mod tests {
         assert_eq!(
             format_build_requires(&dependencies, &provided),
             "mvn(org.a:only-a)\nmvn(org.m:only-b)\nmvn(org.z:shared)\n"
+        );
+    }
+
+    #[test]
+    fn read_pom_bounded_rejects_directory_path() {
+        let tmp = TempDir::new("dir-pom");
+        let dir_path = tmp.path().join("pom.xml");
+        fs::create_dir_all(&dir_path).expect("failed to create directory at pom.xml path");
+
+        let err = read_pom_bounded(&dir_path, MAX_POM_BYTES)
+            .expect_err("directory path must be rejected as non-regular file");
+        assert!(
+            err.contains("regular file"),
+            "expected non-regular file error, got: {}",
+            err
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pom_bounded_rejects_fifo_without_hanging() {
+        use std::process::Command;
+
+        let tmp = TempDir::new("fifo-pom");
+        let fifo_path = tmp.path().join("pom.xml");
+
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("failed to invoke mkfifo");
+        assert!(status.success(), "mkfifo should exit successfully");
+
+        let err =
+            read_pom_bounded(&fifo_path, MAX_POM_BYTES).expect_err("FIFO must be rejected immediately without hanging");
+        assert!(
+            err.contains("regular file"),
+            "expected non-regular file error for FIFO, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn duplicate_module_entries_are_deduplicated_before_enqueuing() {
+        let tmp = TempDir::new("dup-modules");
+        let root = tmp.path().join("root");
+
+        let mut modules_xml = String::new();
+        for _ in 0..500 {
+            modules_xml.push_str("<module>sub</module>\n");
+        }
+        let root_pom = format!(
+            "<project>\n\
+                <modelVersion>4.0.0</modelVersion>\n\
+                <groupId>com.example</groupId>\n\
+                <artifactId>root-proj</artifactId>\n\
+                <version>1.0.0</version>\n\
+                <modules>\n\
+                    {modules_xml}\
+                </modules>\n\
+            </project>"
+        );
+        write_test_file(&root.join("pom.xml"), &root_pom);
+        write_test_file(
+            &root.join("sub/pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>root-proj</artifactId>
+                    <version>1.0.0</version>
+                </parent>
+                <artifactId>sub</artifactId>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.dep</groupId>
+                        <artifactId>sub-dep</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        let canonical_root = fs::canonicalize(&root).expect("failed to canonicalize root");
+        let project: Project = serde_xml_rs::from_str(&root_pom).expect("failed to parse root POM");
+        let mut state = ResolverState::new(MAX_MODULES, MAX_QUEUE_LEN);
+        state.collect_project(project, "root", &canonical_root, &canonical_root, false);
+
+        assert_eq!(
+            state.queue.len(),
+            1,
+            "500 duplicate <module>sub</module> entries must enqueue sub only once, got queue len {}",
+            state.queue.len()
+        );
+        assert_eq!(
+            state.enqueued.len(),
+            1,
+            "500 duplicate <module>sub</module> entries must record sub only once, got enqueued len {}",
+            state.enqueued.len()
+        );
+
+        let (deps, provided) = resolve_build_requires_with_limits(vec![root], false, 2, 2)
+            .expect("deduplicated modules should succeed within tight limits");
+        assert!(deps.contains(&(String::from("org.dep"), String::from("sub-dep"))));
+        assert!(provided.contains(&(String::from("com.example"), String::from("sub"))));
+    }
+
+    #[test]
+    fn exceeding_max_modules_returns_error() {
+        let tmp = TempDir::new("max-modules");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <modules>
+                    <module>mod-a</module>
+                    <module>mod-b</module>
+                </modules>
+            </project>"#,
+        );
+        for name in &["mod-a", "mod-b"] {
+            write_test_file(
+                &root.join(name).join("pom.xml"),
+                &format!(
+                    r#"<project>
+                        <modelVersion>4.0.0</modelVersion>
+                        <parent>
+                            <groupId>com.example</groupId>
+                            <artifactId>root-proj</artifactId>
+                            <version>1.0.0</version>
+                        </parent>
+                        <artifactId>{name}</artifactId>
+                    </project>"#
+                ),
+            );
+        }
+
+        let errors = resolve_build_requires_with_limits(vec![root], false, 2, 16)
+            .expect_err("exceeding max_modules must return Err");
+        assert!(
+            errors.iter().any(|(_, msg)| msg.contains("Module limit")),
+            "expected module limit error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn exceeding_max_queue_len_returns_error() {
+        let tmp = TempDir::new("max-queue");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <modules>
+                    <module>mod-1</module>
+                    <module>mod-2</module>
+                    <module>mod-3</module>
+                    <module>mod-4</module>
+                </modules>
+            </project>"#,
+        );
+        for idx in 1..=4 {
+            write_test_file(
+                &root.join(format!("mod-{idx}")).join("pom.xml"),
+                &format!(
+                    r#"<project>
+                        <modelVersion>4.0.0</modelVersion>
+                        <parent>
+                            <groupId>com.example</groupId>
+                            <artifactId>root-proj</artifactId>
+                            <version>1.0.0</version>
+                        </parent>
+                        <artifactId>mod-{idx}</artifactId>
+                    </project>"#
+                ),
+            );
+        }
+
+        let errors = resolve_build_requires_with_limits(vec![root], false, 16, 3)
+            .expect_err("exceeding max_queue_len must return Err");
+        assert!(
+            errors.iter().any(|(_, msg)| msg.contains("queue limit")),
+            "expected queue limit error, got: {:?}",
+            errors
         );
     }
 }
