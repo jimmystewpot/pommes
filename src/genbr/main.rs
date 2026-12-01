@@ -1553,4 +1553,50 @@ mod tests {
             errors
         );
     }
+
+    #[test]
+    fn padded_property_values_in_project_and_profile_resolve_cleanly() {
+        let tmp = TempDir::new("padded-props");
+        let root = tmp.path().join("root");
+
+        write_test_file(
+            &root.join("pom.xml"),
+            r#"<project>
+                <modelVersion>4.0.0</modelVersion>
+                <groupId>com.example</groupId>
+                <artifactId>root-proj</artifactId>
+                <version>1.0.0</version>
+                <properties>
+                    <dep.group>
+                        org.example
+                    </dep.group>
+                </properties>
+                <profiles>
+                    <profile>
+                        <id>default-prof</id>
+                        <activation>
+                            <activeByDefault>true</activeByDefault>
+                        </activation>
+                        <properties>
+                            <prof.artifact> padded-lib </prof.artifact>
+                        </properties>
+                    </profile>
+                </profiles>
+                <dependencies>
+                    <dependency>
+                        <groupId>${dep.group}</groupId>
+                        <artifactId>${prof.artifact}</artifactId>
+                    </dependency>
+                </dependencies>
+            </project>"#,
+        );
+
+        let (deps, _provided) =
+            resolve_build_requires(vec![root], false).expect("padded property values should trim and resolve cleanly");
+        assert!(
+            deps.contains(&(String::from("org.example"), String::from("padded-lib"))),
+            "expected trimmed interpolated dependency in {:?}",
+            deps
+        );
+    }
 }

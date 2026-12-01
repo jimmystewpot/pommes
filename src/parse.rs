@@ -220,6 +220,37 @@ fn validate_xml(input: &str, limits: &ParseLimits) -> Result<(), PomError> {
                     });
                 }
             },
+            Ok(Event::GeneralRef(ref entity)) => {
+                let decoded_len = match entity.resolve_char_ref() {
+                    Ok(Some(ch)) => ch.len_utf8(),
+                    Ok(None) => match entity.as_ref() {
+                        "amp" | "lt" | "gt" | "quot" | "apos" => 1,
+                        other => other.len(),
+                    },
+                    Err(err) => {
+                        let pos = usize::try_from(reader.error_position()).unwrap_or(input.len());
+                        let (line, column) = byte_offset_to_line_col(input, pos);
+                        return Err(PomError::XmlSyntax {
+                            line: Some(line),
+                            column: Some(column),
+                            message: err.to_string(),
+                        });
+                    },
+                };
+                current_data_len = current_data_len.saturating_add(decoded_len);
+                if current_data_len > limits.max_data_length {
+                    let pos = usize::try_from(reader.error_position()).unwrap_or(input.len());
+                    let (line, column) = byte_offset_to_line_col(input, pos);
+                    return Err(PomError::XmlSyntax {
+                        line: Some(line),
+                        column: Some(column),
+                        message: format!(
+                            "XML text data length exceeds maximum of {} bytes",
+                            limits.max_data_length
+                        ),
+                    });
+                }
+            },
             Ok(Event::Eof) => {
                 if depth > 0 {
                     let pos = usize::try_from(reader.error_position()).unwrap_or(input.len());
@@ -328,6 +359,12 @@ fn normalize_modules(modules: &mut crate::Modules) {
     }
 }
 
+fn normalize_properties(properties: &mut std::collections::HashMap<String, String>) {
+    for value in properties.values_mut() {
+        trim_in_place(value);
+    }
+}
+
 fn normalize_project(project: &mut Project) {
     trim_in_place(&mut project.model_version);
     trim_opt(&mut project.group_id);
@@ -335,6 +372,19 @@ fn normalize_project(project: &mut Project) {
     trim_opt(&mut project.version);
     trim_opt(&mut project.packaging);
     trim_opt(&mut project.inception_year);
+    normalize_properties(&mut project.properties);
+
+    if let Some(developers) = project.developers.as_mut() {
+        for dev in &mut developers.developers {
+            normalize_properties(&mut dev.properties);
+        }
+    }
+
+    if let Some(contributors) = project.contributors.as_mut() {
+        for contributor in &mut contributors.contributors {
+            normalize_properties(&mut contributor.properties);
+        }
+    }
 
     if let Some(parent) = project.parent.as_mut() {
         trim_in_place(&mut parent.group_id);
@@ -364,6 +414,7 @@ fn normalize_project(project: &mut Project) {
     if let Some(profiles) = project.profiles.as_mut() {
         for profile in &mut profiles.profiles {
             trim_opt(&mut profile.id);
+            normalize_properties(&mut profile.properties);
             if let Some(deps) = profile.dependencies.as_mut() {
                 normalize_dependencies(deps);
             }
@@ -593,6 +644,77 @@ mod tests {
             ..ParseLimits::default()
         };
         let err = parse_str_with_limits(long_data, &limits).expect_err("oversized split text data should fail");
+        assert!(
+            matches!(err, PomError::XmlSyntax { .. }),
+            "expected XmlSyntax, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn parse_str_trims_project_and_profile_property_values() {
+        let xml = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>prop-trim</artifactId>
+  <properties>
+    <dep.group>
+      org.example
+    </dep.group>
+  </properties>
+  <profiles>
+    <profile>
+      <id>default-prof</id>
+      <activation>
+        <activeByDefault>true</activeByDefault>
+      </activation>
+      <properties>
+        <prof.group> org.profile </prof.group>
+      </properties>
+    </profile>
+  </profiles>
+</project>"#;
+
+        let project = parse_str(xml).expect("POM with padded property values should parse");
+        assert_eq!(
+            project.properties.get("dep.group").map(String::as_str),
+            Some("org.example")
+        );
+        let profile = &project.profiles.as_ref().expect("profiles should be Some").profiles[0];
+        assert_eq!(
+            profile.properties.get("prof.group").map(String::as_str),
+            Some("org.profile")
+        );
+
+        let ctx = crate::PropertyContext::from_project(&project);
+        let limits = crate::InterpolationLimits::default();
+        assert_eq!(
+            ctx.resolve("${dep.group}", &limits)
+                .expect("project property should resolve")
+                .as_ref(),
+            "org.example"
+        );
+        assert_eq!(
+            ctx.resolve("${prof.group}", &limits)
+                .expect("profile property should resolve")
+                .as_ref(),
+            "org.profile"
+        );
+    }
+
+    #[test]
+    fn parse_str_with_limits_counts_general_ref_toward_max_data_length() {
+        // 10 repeated `&#120;` character references decode to 10 ASCII bytes ("xxxxxxxxxx").
+        let xml = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <artifactId>&#120;&#120;&#120;&#120;&#120;&#120;&#120;&#120;&#120;&#120;</artifactId>
+</project>"#;
+        let limits = ParseLimits {
+            max_data_length: 8,
+            ..ParseLimits::default()
+        };
+        let err = parse_str_with_limits(xml, &limits)
+            .expect_err("repeated character references exceeding max_data_length must fail");
         assert!(
             matches!(err, PomError::XmlSyntax { .. }),
             "expected XmlSyntax, got {:?}",
