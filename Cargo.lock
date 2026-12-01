@@ -165,6 +165,8 @@ dependencies = [
  "glob",
  "serde",
  "serde-xml-rs",
+ "thiserror",
+ "xml",
 ]
 
 [[package]]
