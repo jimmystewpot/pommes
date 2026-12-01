@@ -43,6 +43,7 @@ fn push_checked(output: &mut String, chunk: &str, max_output_len: usize) -> Resu
 }
 
 impl<'a> PropertyContext<'a> {
+    #[must_use]
     pub fn from_project(project: &'a Project) -> Self {
         let mut properties = HashMap::with_capacity(project.properties.len().saturating_add(9));
 
@@ -97,6 +98,14 @@ impl<'a> PropertyContext<'a> {
         Self { properties }
     }
 
+    /// Resolves `${...}` Maven property placeholders in `input` within `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InterpolationError::CyclicProperty`] if a cyclic property reference is
+    /// encountered, [`InterpolationError::MaxDepthExceeded`] if nested expansion exceeds
+    /// `limits.max_depth`, or [`InterpolationError::MaxOutputLengthExceeded`] if the expanded
+    /// output exceeds `limits.max_output_len` bytes.
     pub fn resolve<'b>(
         &self,
         input: &'b str,
@@ -126,12 +135,9 @@ impl<'a> PropertyContext<'a> {
             push_checked(output, &rest[..start], limits.max_output_len)?;
 
             let after_open = &rest[start + 2..];
-            let end = match after_open.find('}') {
-                Some(end) => end,
-                None => {
-                    push_checked(output, &rest[start..], limits.max_output_len)?;
-                    return Ok(());
-                },
+            let Some(end) = after_open.find('}') else {
+                push_checked(output, &rest[start..], limits.max_output_len)?;
+                return Ok(());
             };
 
             let key = &after_open[..end];
@@ -154,7 +160,7 @@ impl<'a> PropertyContext<'a> {
                 active.pop();
                 result?;
             } else {
-                push_checked(output, &rest[start..start + 2 + end + 1], limits.max_output_len)?;
+                push_checked(output, &rest[start..=(start + 2 + end)], limits.max_output_len)?;
             }
 
             rest = &after_open[end + 1..];
