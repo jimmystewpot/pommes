@@ -10,7 +10,7 @@ pub struct Project {
     pub contributors: Option<Contributors>,
     pub dependencies: Option<Dependencies>,
     #[serde(rename = "dependencyManagement")]
-    pub dependency_management: Option<Dependencies>,
+    pub dependency_management: Option<DependencyManagement>,
     pub description: Option<String>,
     pub developers: Option<Developers>,
     #[serde(rename = "groupId")]
@@ -43,11 +43,11 @@ pub struct Licenses {
     pub licenses: Vec<License>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct License {
     pub comments: Option<String>,
     pub distribution: Option<String>,
-    pub name: String,
+    pub name: Option<String>,
     pub url: Option<String>,
 }
 
@@ -96,32 +96,66 @@ pub struct Roles {
     pub roles: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Parent {
     #[serde(rename = "artifactId")]
     pub artifact_id: String,
     #[serde(rename = "groupId")]
     pub group_id: String,
+    #[serde(rename = "relativePath")]
+    pub relative_path: Option<String>,
     pub version: Option<String>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Dependencies {
     #[serde(rename = "dependency", default)]
     pub dependencies: Vec<Dependency>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Dependency {
     #[serde(rename = "artifactId")]
     pub artifact_id: String,
+    pub classifier: Option<String>,
     #[serde(rename = "type")]
     pub dtype: Option<String>,
+    pub exclusions: Option<Exclusions>,
     #[serde(rename = "groupId")]
     pub group_id: String,
     pub optional: Option<bool>,
     pub scope: Option<String>,
+    #[serde(rename = "systemPath")]
+    pub system_path: Option<String>,
     pub version: Option<String>,
+}
+
+impl Dependency {
+    pub fn effective_type(&self) -> &str {
+        self.dtype.as_deref().unwrap_or("jar")
+    }
+
+    pub fn effective_scope(&self) -> &str {
+        self.scope.as_deref().unwrap_or("compile")
+    }
+
+    pub fn is_optional(&self) -> bool {
+        self.optional.unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Exclusions {
+    #[serde(rename = "exclusion", default)]
+    pub exclusions: Vec<Exclusion>,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Exclusion {
+    #[serde(rename = "artifactId")]
+    pub artifact_id: String,
+    #[serde(rename = "groupId")]
+    pub group_id: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -165,9 +199,9 @@ pub struct TestResources {
     pub test_resources: Vec<Resource>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Resource {
-    pub directory: String,
+    pub directory: Option<String>,
     pub excludes: Option<Excludes>,
     pub filtering: Option<bool>,
     pub includes: Option<Includes>,
@@ -193,9 +227,9 @@ pub struct Plugins {
     pub plugins: Vec<Plugin>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct PluginManagement {
-    pub plugins: Plugins,
+    pub plugins: Option<Plugins>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -263,13 +297,17 @@ pub struct Profiles {
     pub profiles: Vec<Profile>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Profile {
     pub activation: Option<Activation>,
-    pub id: Option<String>,
+    pub build: Option<Build>,
+    pub dependencies: Option<Dependencies>,
     #[serde(rename = "dependencyManagement")]
     pub dependency_management: Option<DependencyManagement>,
+    pub id: Option<String>,
     pub modules: Option<Modules>,
+    #[serde(default)]
+    pub properties: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -278,9 +316,9 @@ pub struct Activation {
     pub active_by_default: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct DependencyManagement {
-    pub dependencies: Dependencies,
+    pub dependencies: Option<Dependencies>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -295,8 +333,8 @@ pub struct PluginRepositories {
     pub repositories: Vec<Repository>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Repository {
-    pub id: String,
-    pub url: String,
+    pub id: Option<String>,
+    pub url: Option<String>,
 }
