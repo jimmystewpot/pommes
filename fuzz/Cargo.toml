@@ -1,0 +1,22 @@
+[package]
+name = "pommes-fuzz"
+version = "0.0.0"
+edition = "2018"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pommes = { path = "..", default-features = false }
+
+[[bin]]
+name = "parse_pom"
+path = "fuzz_targets/parse_pom.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
