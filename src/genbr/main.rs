@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt::Write;
 use std::fs::{self, File};

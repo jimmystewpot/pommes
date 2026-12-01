@@ -2,6 +2,14 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Semantic projection of a Maven Project Object Model (`pom.xml`).
+///
+/// # Serialisation caveats
+///
+/// `Project` implements [`Serialize`] as a lossy semantic projection rather than
+/// a format-preserving XML writer: serialising a parsed `Project` does not
+/// preserve XML comments, whitespace formatting, line endings, attribute
+/// ordering, or unmodelled elements such as `<configuration>` blocks.
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Project {
     #[serde(rename = "artifactId")]
