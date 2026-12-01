@@ -5,8 +5,6 @@ use encoding_rs::{DecoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8};
 
 use crate::PomError;
 
-const PROLOG_SNIFF_LEN: usize = 256;
-
 /// Strips a single leading UTF-8 BOM (`\u{FEFF}`) from `input`, if present.
 pub fn strip_utf8_bom(input: &str) -> &str {
     input.strip_prefix('\u{FEFF}').unwrap_or(input)
@@ -31,6 +29,11 @@ pub fn decode_xml_bytes(bytes: &[u8], max_decoded_bytes: usize) -> Result<Cow<'_
         let label = std::str::from_utf8(&bytes[span.clone()]).map_err(|_| PomError::UnsupportedEncoding {
             encoding: String::from_utf8_lossy(&bytes[span]).into_owned(),
         })?;
+        if is_iso_8859_1_label(label) {
+            let mut decoded = decode_iso_8859_1_bounded(bytes, max_decoded_bytes)?;
+            normalise_prolog_encoding_to_utf8(&mut decoded, max_decoded_bytes)?;
+            return Ok(Cow::Owned(decoded));
+        }
         let encoding = Encoding::for_label(label.as_bytes()).ok_or_else(|| PomError::UnsupportedEncoding {
             encoding: label.to_string(),
         })?;
@@ -43,6 +46,38 @@ pub fn decode_xml_bytes(bytes: &[u8], max_decoded_bytes: usize) -> Result<Cow<'_
     }
 
     validate_utf8_borrowed(bytes, max_decoded_bytes)
+}
+
+fn is_iso_8859_1_label(label: &str) -> bool {
+    let trimmed = label.trim_matches(|c: char| c.is_ascii_whitespace());
+    trimmed.eq_ignore_ascii_case("iso-8859-1")
+        || trimmed.eq_ignore_ascii_case("iso_8859-1")
+        || trimmed.eq_ignore_ascii_case("iso8859-1")
+        || trimmed.eq_ignore_ascii_case("iso88591")
+        || trimmed.eq_ignore_ascii_case("latin1")
+        || trimmed.eq_ignore_ascii_case("latin-1")
+        || trimmed.eq_ignore_ascii_case("l1")
+        || trimmed.eq_ignore_ascii_case("csisolatin1")
+        || trimmed.eq_ignore_ascii_case("ibm819")
+        || trimmed.eq_ignore_ascii_case("cp819")
+}
+
+fn decode_iso_8859_1_bounded(bytes: &[u8], max_decoded_bytes: usize) -> Result<String, PomError> {
+    let mut decoded_len = 0usize;
+    for &b in bytes {
+        decoded_len = decoded_len.saturating_add(if b < 0x80 { 1 } else { 2 });
+        if decoded_len > max_decoded_bytes {
+            return Err(PomError::SizeLimitExceeded {
+                limit: max_decoded_bytes as u64,
+            });
+        }
+    }
+
+    let mut out = String::with_capacity(decoded_len);
+    for &b in bytes {
+        out.push(char::from(b));
+    }
+    Ok(out)
 }
 
 fn validate_utf8_borrowed(bytes: &[u8], max_decoded_bytes: usize) -> Result<Cow<'_, str>, PomError> {
@@ -119,17 +154,30 @@ fn normalise_prolog_encoding_to_utf8(decoded: &mut String, max_decoded_bytes: us
 }
 
 fn find_xml_prolog_encoding_span(bytes: &[u8]) -> Option<Range<usize>> {
-    let prefix = &bytes[..bytes.len().min(PROLOG_SNIFF_LEN)];
-    if !prefix.starts_with(b"<?xml") {
+    if !bytes.starts_with(b"<?xml") {
         return None;
     }
-    let after_xml = prefix.get(5)?;
+    let after_xml = bytes.get(5)?;
     if !after_xml.is_ascii_whitespace() {
         return None;
     }
 
-    let end = prefix[5..].windows(2).position(|w| w == b"?>")?;
-    let attrs = &prefix[5..5 + end];
+    let rest = &bytes[5..];
+    let mut end = None;
+    let mut idx = 0;
+    while idx + 1 < rest.len() {
+        let b = rest[idx];
+        if b == b'?' && rest[idx + 1] == b'>' {
+            end = Some(idx);
+            break;
+        }
+        if b == b'<' || !b.is_ascii() {
+            return None;
+        }
+        idx += 1;
+    }
+    let end = end?;
+    let attrs = &rest[..end];
     let mut i = 0;
 
     while i < attrs.len() {
@@ -238,6 +286,49 @@ mod tests {
             decoded.contains("encoding=\"UTF-8\""),
             "expected prolog encoding to be normalised to UTF-8, got: {}",
             decoded
+        );
+    }
+
+    #[test]
+    fn decode_iso_8859_1_preserves_c1_byte_0x80_without_windows_1252_aliasing() {
+        let mut bytes = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><name>".to_vec();
+        bytes.push(0x80); // U+0080 in strict ISO-8859-1, NOT '€' (U+20AC)
+        bytes.push(0xE9); // 'é'
+        bytes.extend_from_slice(b"</name>");
+
+        let decoded = decode_xml_bytes(&bytes, 1024).expect("ISO-8859-1 should decode strictly");
+        assert!(
+            decoded.contains("<name>\u{0080}\u{00E9}</name>"),
+            "expected U+0080 + U+00E9 for ISO-8859-1, got: {:?}",
+            decoded
+        );
+        assert!(
+            !decoded.contains('\u{20AC}'),
+            "ISO-8859-1 must not map 0x80 to Windows-1252 Euro sign"
+        );
+    }
+
+    #[test]
+    fn decode_iso_8859_1_with_long_whitespace_in_prolog() {
+        let padding = " ".repeat(320);
+        let mut bytes = format!(
+            "<?xml version=\"1.0\"{}encoding=\"ISO-8859-1\"{}?><name>Jos",
+            padding, padding
+        )
+        .into_bytes();
+        bytes.push(0xE9);
+        bytes.extend_from_slice(b"</name>");
+
+        let decoded =
+            decode_xml_bytes(&bytes, 4096).expect("ISO-8859-1 with >300 bytes prolog whitespace should decode");
+        assert!(
+            decoded.contains("<name>Jos\u{00E9}</name>"),
+            "unexpected decoded output: {}",
+            decoded
+        );
+        assert!(
+            decoded.contains("encoding=\"UTF-8\""),
+            "expected prolog encoding to be normalised to UTF-8"
         );
     }
 
