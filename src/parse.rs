@@ -50,6 +50,8 @@ pub fn parse_str_with_limits(input: &str, limits: &ParseLimits) -> Result<Projec
         });
     }
 
+    let input = crate::encoding::strip_utf8_bom(input);
+
     validate_xml(input, limits)?;
 
     serde_xml_rs::from_str(input).map_err(|err| PomError::XmlSyntax {
@@ -70,7 +72,8 @@ pub fn parse_reader<R: Read>(reader: R, limits: &ParseLimits) -> Result<Project,
         });
     }
 
-    let input = String::from_utf8(buf)?;
+    let max_decoded_bytes = usize::try_from(limits.max_bytes).unwrap_or(usize::MAX);
+    let input = crate::encoding::decode_xml_bytes(&buf, max_decoded_bytes)?;
     parse_str_with_limits(&input, limits)
 }
 
@@ -217,7 +220,7 @@ mod tests {
 
     #[test]
     fn parse_reader_rejects_invalid_utf8() {
-        let invalid: &[u8] = &[0xFF, 0xFE, 0xFD];
+        let invalid: &[u8] = &[0x80, 0x81, 0x82];
         let err = parse_reader(invalid, &ParseLimits::default()).expect_err("invalid UTF-8 should fail");
         match err {
             PomError::InvalidUtf8(_) => {},

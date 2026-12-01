@@ -1,6 +1,7 @@
 #![warn(missing_debug_implementations)]
 #![warn(clippy::unwrap_used)]
 
+mod encoding;
 mod error;
 mod parse;
 mod parser;

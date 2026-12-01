@@ -23,6 +23,7 @@ cli = ["dep:clap"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "wrap_help"], optional = true }
+encoding_rs = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde-xml-rs = "0.8"
 thiserror = "2"
