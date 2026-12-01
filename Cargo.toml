@@ -10,7 +10,7 @@ authors = ["Fabio Valentini <decathorpe@gmail.com>"]
 readme = "README.md"
 categories = ["parser-implementations"]
 keywords = ["maven", "pom", "serde", "xml"]
-repository = "https://pagure.io/ironthree/pommes"
+repository = "https://github.com/jimmystewpot/pommes"
 
 [[bin]]
 name = "mvn-genbr"
@@ -35,6 +35,3 @@ glob = "^0.3"
 codegen-units = 1
 lto = true
 opt-level = 3
-
-[badges]
-maintenance = { status = "deprecated" }
